@@ -1,0 +1,999 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>弹珠碰撞游戏</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        body {
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            background: linear-gradient(135deg, #0f0c29, #302b63, #24243e);
+            font-family: 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', Arial, sans-serif;
+            user-select: none;
+            overflow: hidden;
+        }
+        .game-wrapper {
+            position: relative;
+            border-radius: 16px;
+            box-shadow:
+                0 0 60px rgba(58, 143, 212, 0.15),
+                0 20px 60px rgba(0, 0, 0, 0.5);
+        }
+        canvas {
+            display: block;
+            border-radius: 16px;
+            cursor: default;
+        }
+    </style>
+</head>
+<body>
+    <div class="game-wrapper">
+        <canvas id="gameCanvas"></canvas>
+    </div>
+
+    <script>
+        // ============================================================
+        //  SETUP
+        // ============================================================
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+
+        const dpr = window.devicePixelRatio || 1;
+        const W = 760;
+        const H = 560;
+        canvas.style.width = W + 'px';
+        canvas.style.height = H + 'px';
+        canvas.width = W * dpr;
+        canvas.height = H * dpr;
+        ctx.scale(dpr, dpr);
+
+        // ============================================================
+        //  CONSTANTS
+        // ============================================================
+        const BALL_RADIUS = 14;
+        const FRICTION = 0.992;
+        const WALL_RESTITUTION = 0.92;
+        const MAX_PULL = 220;
+        const POWER_SCALE = 0.095;
+        const RED_ZONE_RADIUS = 42;
+        const COUNTDOWN_SECONDS = 12;
+        const GRAB_DIST = 32;
+        const STILL_THRESHOLD = 0.08;
+
+        // ============================================================
+        //  STATE
+        // ============================================================
+        const redZone = { x: W / 2, y: H / 2, radius: RED_ZONE_RADIUS };
+        let ball = { x: 85, y: H - 85, vx: 0, vy: 0 };
+
+        let state = 'ready'; // 'ready' | 'playing' | 'ended'
+        let countdown = COUNTDOWN_SECONDS;
+        let countdownFraction = 0;
+        let result = null; // 'win' | 'lose'
+
+        // Drag
+        let isDragging = false;
+        let dragX = 0;
+        let dragY = 0;
+        let grabbedAtX = 0;
+        let grabbedAtY = 0;
+
+        // Particles
+        let particles = [];
+
+        // Animation
+        let lastTime = 0;
+        let timeSinceLastSecond = 0;
+
+        // ============================================================
+        //  HELPERS
+        // ============================================================
+        function dist(x1, y1, x2, y2) {
+            return Math.hypot(x2 - x1, y2 - y1);
+        }
+
+        function clamp(v, min, max) {
+            return Math.max(min, Math.min(max, v));
+        }
+
+        function rand(min, max) {
+            return Math.random() * (max - min) + min;
+        }
+
+        function drawRoundRect(ctx, x, y, w, h, r) {
+            ctx.beginPath();
+            ctx.moveTo(x + r, y);
+            ctx.lineTo(x + w - r, y);
+            ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+            ctx.lineTo(x + w, y + h - r);
+            ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+            ctx.lineTo(x + r, y + h);
+            ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+            ctx.lineTo(x, y + r);
+            ctx.quadraticCurveTo(x, y, x + r, y);
+            ctx.closePath();
+        }
+
+        // ============================================================
+        //  RESET
+        // ============================================================
+        function resetGame() {
+            ball.x = 85;
+            ball.y = H - 85;
+            ball.vx = 0;
+            ball.vy = 0;
+            countdown = COUNTDOWN_SECONDS;
+            countdownFraction = 0;
+            timeSinceLastSecond = 0;
+            result = null;
+            isDragging = false;
+            particles = [];
+            state = 'playing';
+        }
+
+        // ============================================================
+        //  PHYSICS
+        // ============================================================
+        function updatePhysics(dt) {
+            if (state !== 'playing') return;
+            if (isDragging) return;
+
+            const steps = Math.min(Math.ceil(dt * 120), 8);
+            const subDt = dt / steps;
+
+            for (let s = 0; s < steps; s++) {
+                // Friction
+                ball.vx *= Math.pow(FRICTION, subDt * 60);
+                ball.vy *= Math.pow(FRICTION, subDt * 60);
+
+                // Still threshold
+                if (Math.abs(ball.vx) < STILL_THRESHOLD && Math.abs(ball.vy) < STILL_THRESHOLD) {
+                    ball.vx = 0;
+                    ball.vy = 0;
+                }
+
+                // Integrate position
+                ball.x += ball.vx * subDt * 60;
+                ball.y += ball.vy * subDt * 60;
+
+                // Wall collisions (bounce)
+                if (ball.x - BALL_RADIUS < 0) {
+                    ball.x = BALL_RADIUS;
+                    ball.vx = -ball.vx * WALL_RESTITUTION;
+                    spawnBounceParticles(0, ball.y, 'right');
+                }
+                if (ball.x + BALL_RADIUS > W) {
+                    ball.x = W - BALL_RADIUS;
+                    ball.vx = -ball.vx * WALL_RESTITUTION;
+                    spawnBounceParticles(W, ball.y, 'left');
+                }
+                if (ball.y - BALL_RADIUS < 0) {
+                    ball.y = BALL_RADIUS;
+                    ball.vy = -ball.vy * WALL_RESTITUTION;
+                    spawnBounceParticles(ball.x, 0, 'down');
+                }
+                if (ball.y + BALL_RADIUS > H) {
+                    ball.y = H - BALL_RADIUS;
+                    ball.vy = -ball.vy * WALL_RESTITUTION;
+                    spawnBounceParticles(ball.x, H, 'up');
+                }
+            }
+        }
+
+        // ============================================================
+        //  PARTICLES
+        // ============================================================
+        function spawnBounceParticles(x, y, dir) {
+            const count = 6;
+            for (let i = 0; i < count; i++) {
+                let angle;
+                switch (dir) {
+                    case 'left': angle = rand(1.8, 3.0); break;
+                    case 'right': angle = rand(-0.3, 1.0); break;
+                    case 'up': angle = rand(4.0, 5.3); break;
+                    case 'down': angle = rand(1.0, 2.3); break;
+                    default: angle = rand(0, Math.PI * 2);
+                }
+                const speed = rand(1, 3);
+                particles.push({
+                    x: x,
+                    y: y,
+                    vx: Math.cos(angle) * speed,
+                    vy: Math.sin(angle) * speed,
+                    life: 1,
+                    decay: rand(0.02, 0.05),
+                    size: rand(2, 5),
+                    color: `hsl(210, 80%, ${rand(50, 80)}%)`
+                });
+            }
+        }
+
+        function updateParticles() {
+            for (let i = particles.length - 1; i >= 0; i--) {
+                const p = particles[i];
+                p.x += p.vx;
+                p.y += p.vy;
+                p.life -= p.decay;
+                if (p.life <= 0) {
+                    particles.splice(i, 1);
+                }
+            }
+        }
+
+        // ============================================================
+        //  TIMER
+        // ============================================================
+        function updateTimer(dt) {
+            if (state !== 'playing') return;
+            if (isDragging) return;
+
+            timeSinceLastSecond += dt;
+            countdownFraction += dt;
+
+            while (timeSinceLastSecond >= 1) {
+                timeSinceLastSecond -= 1;
+                countdown--;
+
+                if (countdown <= 0) {
+                    countdown = 0;
+                    // Final judgment
+                    const d = dist(ball.x, ball.y, redZone.x, redZone.y);
+                    result = d <= redZone.radius ? 'win' : 'lose';
+                    state = 'ended';
+                    break;
+                }
+            }
+        }
+
+        // ============================================================
+        //  DRAWING
+        // ============================================================
+        function drawBackground() {
+            // Base background
+            const grad = ctx.createRadialGradient(W / 2, H / 2, 0, W / 2, H / 2, W * 0.7);
+            grad.addColorStop(0, '#1b2d4a');
+            grad.addColorStop(1, '#0d1b2a');
+            ctx.fillStyle = grad;
+            ctx.fillRect(0, 0, W, H);
+
+            // Grid
+            ctx.strokeStyle = 'rgba(255,255,255,0.025)';
+            ctx.lineWidth = 1;
+            const gridS = 50;
+            for (let x = 0; x <= W; x += gridS) {
+                ctx.beginPath();
+                ctx.moveTo(x, 0);
+                ctx.lineTo(x, H);
+                ctx.stroke();
+            }
+            for (let y = 0; y <= H; y += gridS) {
+                ctx.beginPath();
+                ctx.moveTo(0, y);
+                ctx.lineTo(W, y);
+                ctx.stroke();
+            }
+
+            // Border walls
+            ctx.shadowColor = 'rgba(74, 111, 165, 0.3)';
+            ctx.shadowBlur = 10;
+            ctx.strokeStyle = '#3a6a9e';
+            ctx.lineWidth = 3;
+            ctx.strokeRect(3, 3, W - 6, H - 6);
+            ctx.shadowBlur = 0;
+
+            // Inner border
+            ctx.strokeStyle = 'rgba(74, 111, 165, 0.15)';
+            ctx.lineWidth = 1;
+            ctx.strokeRect(8, 8, W - 16, H - 16);
+        }
+
+        function drawRedZone() {
+            const z = redZone;
+            const pulse = Math.sin(Date.now() / 400) * 0.15 + 0.85;
+            const t = Date.now() / 600;
+
+            // Outer glow
+            ctx.shadowColor = 'rgba(255, 60, 60, 0.2)';
+            ctx.shadowBlur = 25;
+
+            const glow = ctx.createRadialGradient(z.x, z.y, z.radius * 0.3, z.x, z.y, z.radius * 2.2);
+            glow.addColorStop(0, `rgba(255, 60, 60, ${0.25 * pulse})`);
+            glow.addColorStop(0.5, `rgba(255, 60, 60, ${0.08 * pulse})`);
+            glow.addColorStop(1, 'rgba(255, 60, 60, 0)');
+            ctx.fillStyle = glow;
+            ctx.beginPath();
+            ctx.arc(z.x, z.y, z.radius * 2.2, 0, Math.PI * 2);
+            ctx.fill();
+
+            ctx.shadowBlur = 0;
+
+            // Rotating border segments
+            for (let i = 0; i < 4; i++) {
+                const startAngle = t + i * Math.PI / 2;
+                const endAngle = startAngle + Math.PI / 3;
+                ctx.strokeStyle = `rgba(255, 100, 100, ${0.5 + 0.3 * Math.sin(t + i)})`;
+                ctx.lineWidth = 2.5;
+                ctx.beginPath();
+                ctx.arc(z.x, z.y, z.radius + 3, startAngle, endAngle);
+                ctx.stroke();
+            }
+
+            // Fill
+            ctx.fillStyle = `rgba(255, 50, 50, ${0.12 + 0.08 * pulse})`;
+            ctx.beginPath();
+            ctx.arc(z.x, z.y, z.radius, 0, Math.PI * 2);
+            ctx.fill();
+
+            // Border
+            ctx.strokeStyle = `rgba(255, 80, 80, ${0.5 + 0.3 * pulse})`;
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.arc(z.x, z.y, z.radius, 0, Math.PI * 2);
+            ctx.stroke();
+
+            // Crosshair
+            ctx.strokeStyle = `rgba(255, 80, 80, 0.15)`;
+            ctx.lineWidth = 1;
+            const crossLen = z.radius * 0.6;
+            ctx.beginPath();
+            ctx.moveTo(z.x - crossLen, z.y);
+            ctx.lineTo(z.x + crossLen, z.y);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(z.x, z.y - crossLen);
+            ctx.lineTo(z.x, z.y + crossLen);
+            ctx.stroke();
+
+            // Label
+            ctx.fillStyle = `rgba(255, 150, 150, ${0.3 + 0.2 * pulse})`;
+            ctx.font = '11px "PingFang SC", "Microsoft YaHei", Arial, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText('目标区域', z.x, z.y);
+        }
+
+        function drawBall() {
+            const b = ball;
+
+            // Shadow
+            ctx.fillStyle = 'rgba(0,0,0,0.35)';
+            ctx.beginPath();
+            ctx.arc(b.x + 3, b.y + 3, BALL_RADIUS, 0, Math.PI * 2);
+            ctx.fill();
+
+            // Glow
+            ctx.shadowColor = 'rgba(100, 200, 255, 0.15)';
+            ctx.shadowBlur = 18;
+
+            // Main body
+            const gradient = ctx.createRadialGradient(
+                b.x - BALL_RADIUS * 0.35,
+                b.y - BALL_RADIUS * 0.35,
+                BALL_RADIUS * 0.05,
+                b.x, b.y, BALL_RADIUS
+            );
+            gradient.addColorStop(0, '#8ad4ff');
+            gradient.addColorStop(0.3, '#4da6e0');
+            gradient.addColorStop(0.7, '#2d7bb6');
+            gradient.addColorStop(1, '#1a4a6e');
+
+            ctx.fillStyle = gradient;
+            ctx.beginPath();
+            ctx.arc(b.x, b.y, BALL_RADIUS, 0, Math.PI * 2);
+            ctx.fill();
+
+            ctx.shadowBlur = 0;
+
+            // Highlight
+            ctx.fillStyle = 'rgba(255,255,255,0.5)';
+            ctx.beginPath();
+            ctx.ellipse(
+                b.x - BALL_RADIUS * 0.25,
+                b.y - BALL_RADIUS * 0.3,
+                BALL_RADIUS * 0.25,
+                BALL_RADIUS * 0.15,
+                -0.5, 0, Math.PI * 2
+            );
+            ctx.fill();
+
+            // Secondary highlight
+            ctx.fillStyle = 'rgba(255,255,255,0.15)';
+            ctx.beginPath();
+            ctx.ellipse(
+                b.x + BALL_RADIUS * 0.15,
+                b.y + BALL_RADIUS * 0.2,
+                BALL_RADIUS * 0.1,
+                BALL_RADIUS * 0.08,
+                0.3, 0, Math.PI * 2
+            );
+            ctx.fill();
+
+            // Rim
+            ctx.strokeStyle = 'rgba(255,255,255,0.2)';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.arc(b.x, b.y, BALL_RADIUS, 0, Math.PI * 2);
+            ctx.stroke();
+        }
+
+        function drawAim() {
+            if (!isDragging || state !== 'playing') return;
+
+            const dx = ball.x - dragX;
+            const dy = ball.y - dragY;
+            const d = Math.hypot(dx, dy);
+            if (d < 1) return;
+
+            const pullDist = Math.min(d, MAX_PULL);
+            const ratio = pullDist / MAX_PULL;
+
+            const pullX = ball.x - (dx / d) * pullDist;
+            const pullY = ball.y - (dy / d) * pullDist;
+
+            // Slingshot elastic bands
+            const perpAngle = Math.atan2(dy, dx);
+            const offX = -Math.sin(perpAngle) * BALL_RADIUS * 0.6;
+            const offY = Math.cos(perpAngle) * BALL_RADIUS * 0.6;
+
+            ctx.strokeStyle = `rgba(200, 200, 255, ${0.4 + 0.5 * ratio})`;
+            ctx.lineWidth = 2 + ratio * 2;
+            ctx.setLineDash([6, 4]);
+
+            // Left band
+            ctx.beginPath();
+            ctx.moveTo(pullX + offX, pullY + offY);
+            ctx.lineTo(ball.x + offX, ball.y + offY);
+            ctx.stroke();
+
+            // Right band
+            ctx.beginPath();
+            ctx.moveTo(pullX - offX, pullY - offY);
+            ctx.lineTo(ball.x - offX, ball.y - offY);
+            ctx.stroke();
+
+            ctx.setLineDash([]);
+
+            // Central line
+            ctx.strokeStyle = `rgba(255, 255, 255, ${0.2 + 0.3 * ratio})`;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(pullX, pullY);
+            ctx.lineTo(ball.x, ball.y);
+            ctx.stroke();
+
+            // Arrow — launch direction
+            const angle = Math.atan2(dy, dx);
+            const arrowLen = 18 + ratio * 14;
+
+            ctx.strokeStyle = `rgba(100, 200, 255, ${0.4 + 0.6 * ratio})`;
+            ctx.lineWidth = 2.5;
+            ctx.beginPath();
+            ctx.moveTo(ball.x, ball.y);
+            ctx.lineTo(
+                ball.x + Math.cos(angle) * arrowLen,
+                ball.y + Math.sin(angle) * arrowLen
+            );
+            ctx.stroke();
+
+            // Arrowhead
+            const headAngle = 0.6;
+            const headLen = 12;
+            ctx.fillStyle = `rgba(100, 200, 255, ${0.5 + 0.5 * ratio})`;
+            ctx.beginPath();
+            const tipX = ball.x + Math.cos(angle) * (arrowLen + headLen);
+            const tipY = ball.y + Math.sin(angle) * (arrowLen + headLen);
+            ctx.moveTo(tipX, tipY);
+            ctx.lineTo(
+                ball.x + Math.cos(angle) * arrowLen + Math.cos(angle + Math.PI - headAngle) * headLen,
+                ball.y + Math.sin(angle) * arrowLen + Math.sin(angle + Math.PI - headAngle) * headLen
+            );
+            ctx.lineTo(
+                ball.x + Math.cos(angle) * arrowLen + Math.cos(angle + Math.PI + headAngle) * headLen,
+                ball.y + Math.sin(angle) * arrowLen + Math.sin(angle + Math.PI + headAngle) * headLen
+            );
+            ctx.closePath();
+            ctx.fill();
+
+            // Power bar
+            const barX = W / 2 - 120;
+            const barY = H - 28;
+            const barW = 240;
+            const barH = 6;
+
+            ctx.fillStyle = 'rgba(255,255,255,0.08)';
+            drawRoundRect(ctx, barX, barY, barW, barH, barH / 2);
+            ctx.fill();
+
+            const hue = 120 - ratio * 120;
+            ctx.fillStyle = `hsl(${hue}, 100%, 55%)`;
+            ctx.shadowColor = `hsla(${hue}, 100%, 55%, 0.4)`;
+            ctx.shadowBlur = 6;
+            drawRoundRect(ctx, barX + 1, barY + 1, (barW - 2) * ratio, barH - 2, (barH - 2) / 2);
+            ctx.fill();
+            ctx.shadowBlur = 0;
+
+            ctx.fillStyle = `rgba(255,255,255,${0.3 + 0.4 * ratio})`;
+            ctx.font = '11px "PingFang SC", "Microsoft YaHei", Arial, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'bottom';
+            ctx.fillText('蓄力', barX + barW / 2, barY - 5);
+
+            ctx.fillStyle = `rgba(255,255,255,${0.2 + 0.6 * ratio})`;
+            ctx.font = 'bold 13px Arial, sans-serif';
+            ctx.textAlign = 'right';
+            ctx.textBaseline = 'bottom';
+            ctx.fillText(`${Math.round(ratio * 100)}%`, barX + barW, barY - 5);
+        }
+
+        function drawTimer() {
+            if (state !== 'playing') return;
+
+            const sec = Math.ceil(countdown + (1 - timeSinceLastSecond));
+            const urgent = countdown <= 3;
+
+            // Background pill
+            ctx.fillStyle = urgent
+                ? `rgba(200, 30, 30, ${0.3 + 0.2 * Math.sin(Date.now() / 150)})`
+                : 'rgba(0,0,0,0.5)';
+            drawRoundRect(ctx, W / 2 - 55, 14, 110, 42, 21);
+            ctx.fill();
+
+            // Border
+            ctx.strokeStyle = urgent
+                ? `rgba(255, 80, 80, ${0.5 + 0.4 * Math.sin(Date.now() / 150)})`
+                : 'rgba(255,255,255,0.1)';
+            ctx.lineWidth = 1.5;
+            drawRoundRect(ctx, W / 2 - 55, 14, 110, 42, 21);
+            ctx.stroke();
+
+            // Clock icon
+            ctx.fillStyle = urgent ? '#ff6666' : 'rgba(255,255,255,0.7)';
+            ctx.font = '16px Arial, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText('⏱', W / 2 - 32, 35);
+
+            // Time
+            ctx.fillStyle = urgent ? '#ff4444' : '#ffffff';
+            ctx.font = urgent ? 'bold 26px Arial, sans-serif' : '24px Arial, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(sec.toString(), W / 2 + 12, 36);
+
+            // Urgent shake effect
+            if (urgent) {
+                ctx.fillStyle = `rgba(255, 60, 60, ${0.15 * Math.sin(Date.now() / 80)})`;
+                ctx.font = 'bold 30px Arial, sans-serif';
+                ctx.fillText(sec.toString(), W / 2 + 12, 36);
+            }
+        }
+
+        function drawParticles() {
+            for (const p of particles) {
+                ctx.globalAlpha = p.life;
+                ctx.fillStyle = p.color;
+                ctx.beginPath();
+                ctx.arc(p.x, p.y, p.size * p.life, 0, Math.PI * 2);
+                ctx.fill();
+            }
+            ctx.globalAlpha = 1;
+        }
+
+        function drawStatusText() {
+            if (state !== 'playing') return;
+
+            ctx.fillStyle = 'rgba(255,255,255,0.12)';
+            ctx.font = '11px "PingFang SC", "Microsoft YaHei", Arial, sans-serif';
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'bottom';
+            ctx.fillText('拖拽弹珠蓄力 · 松手发射', 14, H - 8);
+
+            // Velocity indicator
+            const speed = Math.hypot(ball.vx, ball.vy);
+            if (speed > 0.5) {
+                ctx.fillStyle = 'rgba(255,255,255,0.15)';
+                ctx.font = '11px Arial, sans-serif';
+                ctx.textAlign = 'right';
+                ctx.textBaseline = 'bottom';
+                ctx.fillText(`速度: ${Math.round(speed * 10) / 10}`, W - 14, H - 8);
+            }
+        }
+
+        function drawReadyScreen() {
+            ctx.fillStyle = 'rgba(0,0,0,0.72)';
+            ctx.fillRect(0, 0, W, H);
+
+            // Title
+            ctx.fillStyle = '#ffffff';
+            ctx.shadowColor = 'rgba(58, 143, 212, 0.5)';
+            ctx.shadowBlur = 30;
+            ctx.font = 'bold 42px "PingFang SC", "Microsoft YaHei", Arial, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText('弹珠碰撞游戏', W / 2, H / 2 - 110);
+            ctx.shadowBlur = 0;
+
+            // Decorative line
+            ctx.strokeStyle = 'rgba(58, 143, 212, 0.4)';
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.moveTo(W / 2 - 120, H / 2 - 75);
+            ctx.lineTo(W / 2 + 120, H / 2 - 75);
+            ctx.stroke();
+
+            // Instructions
+            ctx.fillStyle = '#c8d8e8';
+            ctx.font = '17px "PingFang SC", "Microsoft YaHei", Arial, sans-serif';
+            ctx.fillText('🖱 拖拽弹珠蓄力，松开鼠标发射', W / 2, H / 2 - 20);
+            ctx.fillText('🎯 将弹珠射入中心的红色目标区域', W / 2, H / 2 + 15);
+            ctx.fillText(`⏱ 限时 ${COUNTDOWN_SECONDS} 秒，到达目标则胜利`, W / 2, H / 2 + 50);
+
+            // Physics hint
+            ctx.fillStyle = 'rgba(255,255,255,0.25)';
+            ctx.font = '13px "PingFang SC", "Microsoft YaHei", Arial, sans-serif';
+            ctx.fillText('⚡ 摩擦力减速 · 墙壁反弹 · 可多次发射', W / 2, H / 2 + 85);
+
+            // Ball preview
+            const previewX = W / 2;
+            const previewY = H / 2 + 140;
+            const pr = 20;
+            const pg = ctx.createRadialGradient(previewX - pr * 0.3, previewY - pr * 0.3, 0, previewX, previewY, pr);
+            pg.addColorStop(0, '#8ad4ff');
+            pg.addColorStop(0.5, '#4da6e0');
+            pg.addColorStop(1, '#1a4a6e');
+            ctx.fillStyle = pg;
+            ctx.beginPath();
+            ctx.arc(previewX, previewY, pr, 0, Math.PI * 2);
+            ctx.fill();
+
+            // Start button
+            const btnX = W / 2 - 85;
+            const btnY = H / 2 + 185;
+            const btnW = 170;
+            const btnH = 50;
+
+            const hover = isMouseInRect(btnX, btnY, btnW, btnH);
+            ctx.shadowColor = 'rgba(58, 143, 212, 0.3)';
+            ctx.shadowBlur = 20;
+
+            const btnGrad = ctx.createLinearGradient(btnX, btnY, btnX, btnY + btnH);
+            btnGrad.addColorStop(0, hover ? '#4da6e0' : '#3a8fd4');
+            btnGrad.addColorStop(1, hover ? '#2d7bb6' : '#1e5f8a');
+            ctx.fillStyle = btnGrad;
+            drawRoundRect(ctx, btnX, btnY, btnW, btnH, 12);
+            ctx.fill();
+
+            ctx.shadowBlur = 0;
+
+            ctx.strokeStyle = `rgba(100, 200, 255, ${hover ? 0.4 : 0.15})`;
+            ctx.lineWidth = 1.5;
+            drawRoundRect(ctx, btnX, btnY, btnW, btnH, 12);
+            ctx.stroke();
+
+            ctx.fillStyle = '#ffffff';
+            ctx.font = 'bold 20px "PingFang SC", "Microsoft YaHei", Arial, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText('开始游戏', W / 2, btnY + btnH / 2);
+
+            window._startBtn = { x: btnX, y: btnY, w: btnW, h: btnH };
+        }
+
+        function drawEndScreen() {
+            ctx.fillStyle = 'rgba(0,0,0,0.65)';
+            ctx.fillRect(0, 0, W, H);
+
+            const isWin = result === 'win';
+            const pulse = Math.sin(Date.now() / 300) * 0.05 + 0.95;
+
+            const glowColor = isWin ? 'rgba(76, 175, 80, 0.15)' : 'rgba(255, 60, 60, 0.15)';
+            ctx.shadowColor = glowColor;
+            ctx.shadowBlur = 60;
+
+            ctx.fillStyle = isWin ? '#4CAF50' : '#ff4444';
+            ctx.font = 'bold 56px "PingFang SC", "Microsoft YaHei", Arial, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(isWin ? '胜 利' : '失 败', W / 2, H / 2 - 90);
+            ctx.shadowBlur = 0;
+
+            // Emoji decoration
+            ctx.font = '48px Arial, sans-serif';
+            ctx.fillText(isWin ? '🎉' : '💥', W / 2, H / 2 - 145);
+
+            // Subtitle
+            ctx.fillStyle = isWin ? '#a5d6a7' : '#ef9a9a';
+            ctx.font = '18px "PingFang SC", "Microsoft YaHei", Arial, sans-serif';
+            ctx.fillText(
+                isWin ? '弹珠成功到达目标区域！' : '弹珠未能到达目标区域',
+                W / 2, H / 2 - 25
+            );
+
+            const d = dist(ball.x, ball.y, redZone.x, redZone.y).toFixed(0);
+            ctx.fillStyle = 'rgba(255,255,255,0.3)';
+            ctx.font = '14px "PingFang SC", "Microsoft YaHei", Arial, sans-serif';
+            ctx.fillText(isWin ? '精准命中！' : `距离目标: ${d}px`, W / 2, H / 2 + 12);
+
+            // Restart button
+            const btnX = W / 2 - 85;
+            const btnY = H / 2 + 40;
+            const btnW = 170;
+            const btnH = 50;
+
+            const hover = isMouseInRect(btnX, btnY, btnW, btnH);
+
+            ctx.shadowColor = 'rgba(58, 143, 212, 0.3)';
+            ctx.shadowBlur = 20;
+            const btnGrad = ctx.createLinearGradient(btnX, btnY, btnX, btnY + btnH);
+            btnGrad.addColorStop(0, hover ? '#4da6e0' : '#3a8fd4');
+            btnGrad.addColorStop(1, hover ? '#2d7bb6' : '#1e5f8a');
+            ctx.fillStyle = btnGrad;
+            drawRoundRect(ctx, btnX, btnY, btnW, btnH, 12);
+            ctx.fill();
+            ctx.shadowBlur = 0;
+
+            ctx.strokeStyle = `rgba(100, 200, 255, ${hover ? 0.4 : 0.15})`;
+            ctx.lineWidth = 1.5;
+            drawRoundRect(ctx, btnX, btnY, btnW, btnH, 12);
+            ctx.stroke();
+
+            ctx.fillStyle = '#ffffff';
+            ctx.font = 'bold 20px "PingFang SC", "Microsoft YaHei", Arial, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText('再来一次', W / 2, btnY + btnH / 2);
+
+            window._restartBtn = { x: btnX, y: btnY, w: btnW, h: btnH };
+        }
+
+        function isMouseInRect(x, y, w, h) {
+            return window._mx >= x && window._mx <= x + w &&
+                   window._my >= y && window._my <= y + h;
+        }
+
+        // ============================================================
+        //  MAIN RENDER
+        // ============================================================
+        function render() {
+            ctx.clearRect(0, 0, W, H);
+
+            drawBackground();
+            drawRedZone();
+            drawParticles();
+            drawBall();
+
+            if (state === 'playing') {
+                drawAim();
+                drawTimer();
+                drawStatusText();
+            }
+
+            if (state === 'ready') {
+                drawReadyScreen();
+            }
+
+            if (state === 'ended') {
+                drawEndScreen();
+            }
+        }
+
+        // ============================================================
+        //  GAME LOOP
+        // ============================================================
+        function gameLoop(timestamp) {
+            const dt = lastTime ? Math.min((timestamp - lastTime) / 1000, 0.05) : 0.016;
+            lastTime = timestamp;
+
+            updatePhysics(dt);
+            updateParticles();
+
+            if (state === 'playing' && !isDragging) {
+                updateTimer(dt);
+            }
+
+            render();
+            requestAnimationFrame(gameLoop);
+        }
+
+        // ============================================================
+        //  INPUT — MOUSE
+        // ============================================================
+        function getCanvasPos(clientX, clientY) {
+            const rect = canvas.getBoundingClientRect();
+            return {
+                x: (clientX - rect.left) * (W / rect.width),
+                y: (clientY - rect.top) * (H / rect.height)
+            };
+        }
+
+        canvas.addEventListener('mousedown', (e) => {
+            const pos = getCanvasPos(e.clientX, e.clientY);
+            window._mx = pos.x;
+            window._my = pos.y;
+
+            if (state === 'ready') {
+                const btn = window._startBtn;
+                if (btn && pos.x >= btn.x && pos.x <= btn.x + btn.w &&
+                    pos.y >= btn.y && pos.y <= btn.y + btn.h) {
+                    resetGame();
+                }
+                return;
+            }
+
+            if (state === 'ended') {
+                const btn = window._restartBtn;
+                if (btn && pos.x >= btn.x && pos.x <= btn.x + btn.w &&
+                    pos.y >= btn.y && pos.y <= btn.y + btn.h) {
+                    resetGame();
+                }
+                return;
+            }
+
+            if (state === 'playing') {
+                const d = dist(pos.x, pos.y, ball.x, ball.y);
+                if (d <= GRAB_DIST + BALL_RADIUS) {
+                    isDragging = true;
+                    dragX = pos.x;
+                    dragY = pos.y;
+                    grabbedAtX = ball.x;
+                    grabbedAtY = ball.y;
+                    ball.vx = 0;
+                    ball.vy = 0;
+                }
+            }
+        });
+
+        canvas.addEventListener('mousemove', (e) => {
+            const pos = getCanvasPos(e.clientX, e.clientY);
+            window._mx = pos.x;
+            window._my = pos.y;
+
+            if (isDragging && state === 'playing') {
+                dragX = pos.x;
+                dragY = pos.y;
+
+                // Ball subtly follows drag for feedback
+                const dx = pos.x - grabbedAtX;
+                const dy = pos.y - grabbedAtY;
+                const d = Math.hypot(dx, dy);
+                if (d > 0) {
+                    const pull = Math.min(d, MAX_PULL);
+                    ball.x = grabbedAtX + (dx / d) * pull * 0.08;
+                    ball.y = grabbedAtY + (dy / d) * pull * 0.08;
+                }
+
+                ball.x = clamp(ball.x, BALL_RADIUS, W - BALL_RADIUS);
+                ball.y = clamp(ball.y, BALL_RADIUS, H - BALL_RADIUS);
+            }
+        });
+
+        canvas.addEventListener('mouseup', (e) => {
+            if (isDragging && state === 'playing') {
+                const dx = ball.x - dragX;
+                const dy = ball.y - dragY;
+                const d = Math.hypot(dx, dy);
+
+                if (d > 5) {
+                    const pullDist = Math.min(d, MAX_PULL);
+                    const power = pullDist * POWER_SCALE;
+
+                    ball.vx = (dx / d) * power;
+                    ball.vy = (dy / d) * power;
+                }
+
+                ball.x = grabbedAtX;
+                ball.y = grabbedAtY;
+
+                isDragging = false;
+            }
+        });
+
+        canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+        // ============================================================
+        //  INPUT — TOUCH (mobile support)
+        // ============================================================
+        canvas.addEventListener('touchstart', (e) => {
+            e.preventDefault();
+            const touch = e.touches[0];
+            const pos = getCanvasPos(touch.clientX, touch.clientY);
+            window._mx = pos.x;
+            window._my = pos.y;
+
+            if (state === 'ready') {
+                const btn = window._startBtn;
+                if (btn && pos.x >= btn.x && pos.x <= btn.x + btn.w &&
+                    pos.y >= btn.y && pos.y <= btn.y + btn.h) {
+                    resetGame();
+                }
+                return;
+            }
+
+            if (state === 'ended') {
+                const btn = window._restartBtn;
+                if (btn && pos.x >= btn.x && pos.x <= btn.x + btn.w &&
+                    pos.y >= btn.y && pos.y <= btn.y + btn.h) {
+                    resetGame();
+                }
+                return;
+            }
+
+            if (state === 'playing') {
+                const d = dist(pos.x, pos.y, ball.x, ball.y);
+                if (d <= GRAB_DIST + BALL_RADIUS + 10) {
+                    isDragging = true;
+                    dragX = pos.x;
+                    dragY = pos.y;
+                    grabbedAtX = ball.x;
+                    grabbedAtY = ball.y;
+                    ball.vx = 0;
+                    ball.vy = 0;
+                }
+            }
+        }, { passive: false });
+
+        canvas.addEventListener('touchmove', (e) => {
+            e.preventDefault();
+            if (!isDragging) return;
+            const touch = e.touches[0];
+            const pos = getCanvasPos(touch.clientX, touch.clientY);
+            window._mx = pos.x;
+            window._my = pos.y;
+
+            if (state === 'playing') {
+                dragX = pos.x;
+                dragY = pos.y;
+
+                const dx = pos.x - grabbedAtX;
+                const dy = pos.y - grabbedAtY;
+                const d = Math.hypot(dx, dy);
+                if (d > 0) {
+                    const pull = Math.min(d, MAX_PULL);
+                    ball.x = grabbedAtX + (dx / d) * pull * 0.08;
+                    ball.y = grabbedAtY + (dy / d) * pull * 0.08;
+                }
+
+                ball.x = clamp(ball.x, BALL_RADIUS, W - BALL_RADIUS);
+                ball.y = clamp(ball.y, BALL_RADIUS, H - BALL_RADIUS);
+            }
+        }, { passive: false });
+
+        canvas.addEventListener('touchend', (e) => {
+            e.preventDefault();
+            if (isDragging && state === 'playing') {
+                const dx = ball.x - dragX;
+                const dy = ball.y - dragY;
+                const d = Math.hypot(dx, dy);
+
+                if (d > 5) {
+                    const pullDist = Math.min(d, MAX_PULL);
+                    const power = pullDist * POWER_SCALE;
+
+                    ball.vx = (dx / d) * power;
+                    ball.vy = (dy / d) * power;
+                }
+
+                ball.x = grabbedAtX;
+                ball.y = grabbedAtY;
+
+                isDragging = false;
+            }
+        }, { passive: false });
+
+        // ============================================================
+        //  START
+        // ============================================================
+        window._mx = 0;
+        window._my = 0;
+        requestAnimationFrame(gameLoop);
+    </script>
+</body>
+</html>
