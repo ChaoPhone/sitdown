@@ -1,7 +1,7 @@
 // 技效管理器 - 处理角色技能效果的应用与更新
 
 import type { SkillType } from '../config/characters';
-import type { SkillEffectParams, StunState, ShieldState, CharacterSkillState } from './SkillTypes';
+import type { StunState, ShieldState, CharacterSkillState } from './SkillTypes';
 import { SKILL_DEFAULTS } from './SkillTypes';
 
 // ==================== 物理体接口（简化版） ====================
@@ -26,7 +26,12 @@ export class SkillManager {
   private skillStates: Map<string, CharacterSkillState> = new Map();
   private stunStates: Map<string, StunState> = new Map();
   private shieldStates: Map<string, ShieldState> = new Map();
-  private countdown: number = 0;  // 当前倒计时（用于小鸡技能）
+  private _countdown: number = 0;  // 当前倒计时（用于小鸡技能，内部使用）
+
+  // 获取当前倒计时值
+  getCountdown(): number {
+    return this._countdown;
+  }
 
   // ==================== 初始化方法 ====================
 
@@ -57,9 +62,9 @@ export class SkillManager {
 
   // 设置当前倒计时（用于小鸡减速抗性）
   setCountdown(seconds: number): void {
-    this.countdown = seconds;
+    this._countdown = seconds;
     // 更新小鸡角色的减速抗性状态
-    for (const [id, state] of this.skillStates.entries()) {
+    for (const state of this.skillStates.values()) {
       if (state.skillType === 'speed_resist') {
         state.effects.speedResistActive = seconds <= 3;
         state.effects.speedResistTimeLeft = seconds;
@@ -194,7 +199,7 @@ export class SkillManager {
 
   // 更新眩晕状态（每帧调用）
   updateStunStates(dt: number): void {
-    for (const [id, state] of this.stunStates.entries()) {
+    for (const state of this.stunStates.values()) {
       if (state.isStunned) {
         state.stunTimer -= dt;
         if (state.stunTimer <= 0) {
@@ -208,18 +213,18 @@ export class SkillManager {
 
   // 重置所有技能状态（新游戏开始时）
   reset(): void {
-    for (const [id, state] of this.skillStates.entries()) {
+    for (const [characterId, state] of this.skillStates.entries()) {
       state.effects = { ...SKILL_DEFAULTS[state.skillType] };
       // 重置护盾
       if (state.skillType === 'shield') {
-        this.shieldStates.set(id, {
+        this.shieldStates.set(characterId, {
           hasShield: true,
           shieldCount: 1,
           shieldUsed: false,
         });
       }
       // 重置眩晕
-      this.stunStates.set(id, {
+      this.stunStates.set(characterId, {
         isStunned: false,
         stunTimer: 0,
       });
